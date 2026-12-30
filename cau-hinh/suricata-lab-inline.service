@@ -1,0 +1,17 @@
+[Unit]
+Description=Suricata lab inline IPS
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/suricata -q 42 -c /etc/suricata/suricata.yaml -s /etc/suricata/lab-http.rules -l /var/log/suricata/lab-ips --init-errors-fatal
+ExecStartPost=/usr/sbin/nft -f /etc/suricata/suricata-lab.nft
+ExecStopPost=-/usr/sbin/nft delete table ip suricata_lab
+Restart=on-failure
+RestartSec=3s
+ProtectSystem=full
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target

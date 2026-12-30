@@ -1,0 +1,7 @@
+table ip suricata_lab {
+    chain forward {
+        type filter hook forward priority 10; policy accept;
+        iifname "enp0s8" oifname "enp0s9" ip saddr 10.10.10.10 ip daddr 10.10.20.10 tcp dport 8080 counter queue num 42 bypass
+        iifname "enp0s9" oifname "enp0s8" ip saddr 10.10.20.10 ip daddr 10.10.10.10 tcp sport 8080 counter queue num 42 bypass
+    }
+}

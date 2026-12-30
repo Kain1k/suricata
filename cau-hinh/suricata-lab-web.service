@@ -1,0 +1,17 @@
+[Unit]
+Description=Suricata lab HTTP fixtures
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=www-data
+ExecStart=/usr/bin/python3 -m http.server 8080 --bind 10.10.20.10 --directory /var/lib/suricata-lab-www
+Restart=on-failure
+RestartSec=3s
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target

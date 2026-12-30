@@ -18,7 +18,7 @@ Ba VM có adapter NAT để tải gói và adapter host-only để quản trị.
 
 - Ba VM Ubuntu 22.04 có SSH, Python 3 và tài khoản có quyền `sudo`.
 - Máy điều khiển chạy Linux hoặc WSL với `ansible-core`. Xác nhận được SSH host key của cả ba VM.
-- Cần có `cau-hinh/` và `lab-results/` cạnh `cai-dat.yml` để chạy playbook. Nếu clone từ GitHub, chép hai thư mục này từ bộ lab local của nhóm. Bản Git chỉ theo dõi playbook, README, hướng dẫn và `.gitignore`.
+- Khi clone từ GitHub, giữ `cau-hinh/` và `lab-results/` cạnh `cai-dat.yml`. Repo có sẵn các luật, service, Netplan và cấu hình Suricata mà playbook cần. Bộ bằng chứng và báo cáo được lưu trong workspace của nhóm.
 - Máy Suricata cần kết nối tới kho gói Ubuntu và nguồn ET Open ở lần cài mới.
 
 ## Cài đặt

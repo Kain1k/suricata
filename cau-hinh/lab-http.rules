@@ -1,0 +1,2 @@
+alert http 10.10.10.10 any -> 10.10.20.10 8080 (msg:"LAB HTTP IDS check"; flow:established,to_server; http.uri; content:"/ids-check"; startswith; endswith; sid:1000101; rev:1;)
+drop http 10.10.10.10 any -> 10.10.20.10 8080 (msg:"LAB HTTP IPS check"; flow:established,to_server; http.uri; content:"/ips-check"; startswith; endswith; sid:1000102; rev:1;)
