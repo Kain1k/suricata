@@ -1,0 +1,325 @@
+---
+# Run from WSL or Linux at the repository root. Use the existing VirtualBox NICs.
+#   ansible-playbook -i localhost, cai-dat.yml --syntax-check
+#   ansible-playbook -i localhost, cai-dat.yml --tags preflight -k -K
+#   ansible-playbook -i localhost, cai-dat.yml -k -K
+# On a fresh lab, also add -e lab_apply_network=true to configure only the LAB NICs.
+# Omit -k when using SSH keys. Passwords are prompted and are not stored here.
+- name: Define the three VirtualBox lab VMs
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  tags: [always]
+  tasks:
+    - name: Load the lab inventory into memory
+      ansible.builtin.add_host:
+        name: "{{ item.name }}"
+        groups: [suricata_lab, "{{ item.role }}"]
+        ansible_host: "{{ item.host }}"
+        ansible_user: "{{ item.user }}"
+        lab_netplan_file: "{{ item.name }}-99-lab.yaml"
+        lab_links: "{{ item.links }}"
+        lab_route: "{{ item.route | default({}) }}"
+      loop:
+        - name: attacker
+          role: lab_attacker
+          host: 192.168.56.101
+          user: server
+          links: {enp0s8: 10.10.10.10/24}
+          route: {network: 10.10.20.0/24, gateway: 10.10.10.1, interface: enp0s8, target: 10.10.20.10}
+        - name: sensor
+          role: lab_sensor
+          host: 192.168.56.102
+          user: client
+          links: {enp0s8: 10.10.10.1/24, enp0s9: 10.10.20.1/24}
+        - name: web
+          role: lab_web
+          host: 192.168.56.103
+          user: client
+          links: {enp0s8: 10.10.20.10/24}
+          route: {network: 10.10.10.0/24, gateway: 10.10.20.1, interface: enp0s8, target: 10.10.10.10}
+
+- name: Check and prepare LAB networking
+  hosts: suricata_lab
+  become: true
+  any_errors_fatal: true
+  tasks:
+    - name: Confirm Ubuntu Jammy and the expected LAB interfaces
+      ansible.builtin.assert:
+        that:
+          - ansible_facts.distribution == 'Ubuntu'
+          - ansible_facts.distribution_release == 'jammy'
+          - lab_links.keys() | difference(ansible_facts.interfaces) | length == 0
+          - ansible_facts.default_ipv4.interface | default('') not in lab_links
+      tags: [preflight]
+
+    - name: Read IPv4 addresses on the LAB interfaces
+      ansible.builtin.command: "ip -4 -o addr show dev {{ item.key }}"
+      loop: "{{ lab_links | dict2items }}"
+      register: lab_addresses
+      changed_when: false
+      check_mode: false
+      tags: [preflight]
+
+    - name: Confirm the management address is on a separate interface
+      ansible.builtin.assert:
+        that: ansible_host not in item.stdout
+      loop: "{{ lab_addresses.results }}"
+      loop_control:
+        label: "{{ item.item.key }}"
+      tags: [preflight]
+
+    - name: Read the existing route across the sensor
+      ansible.builtin.command: "ip -4 route get {{ lab_route.target }}"
+      register: route_before
+      changed_when: false
+      failed_when: false
+      check_mode: false
+      when: lab_route | length > 0
+      tags: [preflight]
+
+    - name: Show the detected LAB addresses and route
+      ansible.builtin.debug:
+        msg:
+          addresses: "{{ lab_addresses.results | map(attribute='stdout') | list }}"
+          route: "{{ route_before.stdout | default('directly connected sensor') }}"
+      tags: [preflight]
+
+    - name: Configure the LAB interfaces on a fresh VM when requested
+      when: lab_apply_network | default(false) | bool
+      block:
+        - name: Install the lab Netplan snapshot if the VM has no lab file
+          ansible.builtin.copy:
+            src: "lab-results/{{ lab_netplan_file }}"
+            dest: /etc/netplan/99-lab.yaml
+            owner: root
+            group: root
+            mode: '0600'
+            force: false
+
+        - name: Read the persistent lab file before changing live addresses
+          ansible.builtin.slurp:
+            src: /etc/netplan/99-lab.yaml
+          register: installed_netplan
+          when: not ansible_check_mode
+
+        - name: Confirm the persistent settings match the expected lab layout
+          ansible.builtin.assert:
+            that: >-
+              (installed_netplan.content | b64decode | from_yaml) ==
+              (lookup('ansible.builtin.file', playbook_dir + '/lab-results/' + lab_netplan_file) | from_yaml)
+            fail_msg: Existing /etc/netplan/99-lab.yaml has different settings. Review it before changing the live LAB interfaces.
+          when: not ansible_check_mode
+
+        - name: Verify the complete Netplan configuration parses
+          ansible.builtin.command: netplan generate
+          changed_when: false
+          when: not ansible_check_mode
+
+        - name: Bring up the LAB interfaces only
+          ansible.builtin.command: "ip link set dev {{ item.item.key }} up"
+          loop: "{{ lab_addresses.results }}"
+          when: not ansible_check_mode and item.item.value not in item.stdout
+
+        - name: Set the missing LAB addresses on the expected interfaces
+          ansible.builtin.command: "ip address replace {{ item.item.value }} dev {{ item.item.key }}"
+          loop: "{{ lab_addresses.results }}"
+          when: not ansible_check_mode and item.item.value not in item.stdout
+
+        - name: Install the specific route to the other LAB network
+          ansible.builtin.command: >-
+            ip route replace {{ lab_route.network }} via {{ lab_route.gateway }} dev {{ lab_route.interface }}
+          when:
+            - not ansible_check_mode
+            - lab_route | length > 0
+            - ('via ' ~ lab_route.gateway ~ ' dev ' ~ lab_route.interface) not in (route_before.stdout | default(''))
+
+    - name: Check that the lab network is ready before installing services
+      when: not ansible_check_mode
+      block:
+        - name: Read configured LAB addresses
+          ansible.builtin.command: "ip -4 -o addr show dev {{ item.key }}"
+          register: lab_current
+          changed_when: false
+          loop: "{{ lab_links | dict2items }}"
+          failed_when: item.value not in lab_current.stdout
+
+        - name: Verify the route through the sensor on both endpoints
+          ansible.builtin.command: "ip -4 route get {{ lab_route.target }}"
+          register: lab_route_now
+          changed_when: false
+          failed_when: ('via ' ~ lab_route.gateway ~ ' dev ' ~ lab_route.interface) not in lab_route_now.stdout
+          when: lab_route | length > 0
+
+- name: Set up the static lab Web Server
+  hosts: lab_web
+  become: true
+  any_errors_fatal: true
+  tasks:
+    - name: Ensure Python is installed
+      ansible.builtin.apt:
+        name: python3
+        state: present
+
+    - name: Create the lab document root
+      ansible.builtin.file:
+        path: /var/lib/suricata-lab-www
+        state: directory
+        mode: '0755'
+
+    - name: Create the harmless test resources if absent
+      ansible.builtin.copy:
+        content: "lab-ok\n"
+        dest: "/var/lib/suricata-lab-www/{{ item }}"
+        mode: '0644'
+        force: false
+      loop: [ok, ids-check, ips-check]
+
+    - name: Install the dedicated web unit
+      ansible.builtin.copy:
+        src: cau-hinh/suricata-lab-web.service
+        dest: /etc/systemd/system/suricata-lab-web.service
+        mode: '0644'
+        backup: true
+      register: web_unit
+
+    - name: Enable and start the dedicated web unit
+      ansible.builtin.systemd_service:
+        name: suricata-lab-web
+        daemon_reload: "{{ web_unit.changed }}"
+        enabled: true
+        state: "{{ 'restarted' if web_unit.changed else 'started' }}"
+      when: not ansible_check_mode
+
+- name: Install and validate the Suricata sensor
+  hosts: lab_sensor
+  become: true
+  any_errors_fatal: true
+  tasks:
+    - name: Install the sensor packages without auto-starting the stock service
+      ansible.builtin.apt:
+        name: [suricata, suricata-update, nftables, tcpdump, jq]
+        state: present
+        cache_valid_time: 3600
+        policy_rc_d: 101
+      register: sensor_packages
+
+    - name: Verify the lab configuration matches the installed Suricata version
+      ansible.builtin.command: suricata -V
+      register: suricata_version
+      changed_when: false
+      failed_when: suricata_version.rc != 0 or '6.0.' not in suricata_version.stdout
+      when: not ansible_check_mode
+
+    - name: Persist IP forwarding across reboots
+      ansible.builtin.copy:
+        src: lab-results/90-suricata-lab.conf
+        dest: /etc/sysctl.d/90-suricata-lab.conf
+        mode: '0644'
+        backup: true
+
+    - name: Read live IP forwarding status
+      ansible.builtin.command: sysctl -n net.ipv4.ip_forward
+      register: ip_forward
+      changed_when: false
+      check_mode: false
+
+    - name: Activate IP forwarding on the sensor if required
+      ansible.builtin.command: sysctl -w net.ipv4.ip_forward=1
+      when: not ansible_check_mode and ip_forward.stdout != '1'
+
+    - name: Install the dedicated lab rules and service files
+      ansible.builtin.copy:
+        src: "cau-hinh/{{ item.src }}"
+        dest: "{{ item.dest }}"
+        owner: root
+        group: root
+        mode: '0644'
+        backup: true
+      loop:
+        - {src: lab-http.rules, dest: /etc/suricata/lab-http.rules}
+        - {src: suricata-lab.nft, dest: /etc/suricata/suricata-lab.nft}
+        - {src: suricata-lab-inline.service, dest: /etc/systemd/system/suricata-lab-inline.service}
+      register: sensor_files
+
+    - name: Install the lab YAML validated against the custom rules
+      ansible.builtin.copy:
+        src: lab-results/suricata.yaml
+        dest: /etc/suricata/suricata.yaml
+        owner: root
+        group: root
+        mode: '0644'
+        backup: true
+        validate: /usr/bin/suricata -T -c %s -S /etc/suricata/lab-http.rules --set unix-command.enabled=no --init-errors-fatal
+      register: sensor_yaml
+
+    - name: Download ET Open on initial installation
+      ansible.builtin.command: suricata-update
+      args:
+        creates: /var/lib/suricata/rules/suricata.rules
+      register: et_rules
+      when: not ansible_check_mode
+
+    - name: Prepare the lab IPS log directory
+      ansible.builtin.file:
+        path: /var/log/suricata/lab-ips
+        state: directory
+        mode: '0755'
+
+    - name: Validate and enable the dedicated lab IPS
+      when: not ansible_check_mode
+      block:
+        - name: Check nftables syntax without applying it
+          ansible.builtin.command: nft -c -f /etc/suricata/suricata-lab.nft
+          changed_when: false
+
+        - name: Detect whether setup changed Suricata inputs
+          ansible.builtin.set_fact:
+            sensor_changed: "{{ sensor_packages.changed or sensor_files.changed or sensor_yaml.changed or et_rules.changed }}"
+
+        - name: Verify the effective rule load before starting a changed IDS or IPS
+          ansible.builtin.command: >-
+            suricata -T -c /etc/suricata/suricata.yaml -s /etc/suricata/lab-http.rules
+            --set unix-command.enabled=no --init-errors-fatal
+          changed_when: false
+          when: sensor_changed
+
+        - name: Find the distribution service
+          ansible.builtin.service_facts:
+
+        - name: Stop the distribution service on this dedicated sensor
+          ansible.builtin.systemd_service:
+            name: suricata.service
+            state: stopped
+            enabled: false
+          when: "ansible_facts.services.get('suricata.service', {}).get('status') not in [None, 'not-found']"
+
+        - name: Enable and start the dedicated inline unit
+          ansible.builtin.systemd_service:
+            name: suricata-lab-inline
+            daemon_reload: "{{ sensor_files.changed }}"
+            enabled: true
+            state: "{{ 'restarted' if sensor_changed else 'started' }}"
+
+        - name: Wait for NFQUEUE 42 to be owned by the lab service
+          ansible.builtin.shell: |
+            pid=$(systemctl show -p MainPID --value suricata-lab-inline)
+            awk -v pid="$pid" '$1 == 42 && $2 == pid && pid != 0 {print; found=1} END {exit !found}' /proc/net/netfilter/nfnetlink_queue
+          register: lab_queue
+          changed_when: false
+          retries: 60
+          delay: 5
+          until: lab_queue.rc == 0
+
+- name: Verify HTTP through the lab from the Attacker VM
+  hosts: lab_attacker
+  tasks:
+    - name: Confirm the harmless live controls return HTTP 200
+      ansible.builtin.uri:
+        url: "http://10.10.20.10:8080/{{ item }}"
+        status_code: 200
+        follow_redirects: none
+        use_proxy: false
+        timeout: 5
+      loop: [ok, ids-check]
+      when: not ansible_check_mode
